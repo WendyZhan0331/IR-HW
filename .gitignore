@@ -1,0 +1,16 @@
+# Python bytecode and interpreter caches
+__pycache__/
+*.py[cod]
+
+# Local Python environments
+.venv/
+venv/
+
+# HW2 runtime search cache
+search_cache_bonus.sqlite3
+
+# macOS
+.DS_Store
+
+# large files
+postings.txt

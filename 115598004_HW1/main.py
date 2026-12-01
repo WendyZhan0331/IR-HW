@@ -1,4 +1,3 @@
-import argparse
 import gzip
 import heapq
 import re
@@ -9,6 +8,7 @@ from pathlib import Path
 import nltk
 from nltk.stem import PorterStemmer
 from nltk.corpus import stopwords as nltk_stopwords
+import config
 
 from bs4 import BeautifulSoup, XMLParsedAsHTMLWarning
 import warnings
@@ -18,8 +18,8 @@ TOKEN_RE = re.compile(r"[^\W_]+(?:[-'’][^\W_]+)*", re.UNICODE)
 
 
 # 選擇性預處理開關
-stopwords = True
-stemming = True  
+stopwords = config.REMOVE_STOPWORDS
+stemming = config.APPLY_STEMMING
 
 if stopwords:
     try:
@@ -164,11 +164,11 @@ def merge_segments(segment_paths, output_dir):
     return dictionary_path, postings_path
 
 
-def build(args):
-    input_path = Path(args.input)
+def build(settings):
+    input_path = Path(settings.INPUT_PATH)
     if not input_path.is_file():
         raise SystemExit(f'Input not found: {input_path}')
-    output_dir = Path(args.output)
+    output_dir = Path(settings.OUTPUT_DIR)
     output_dir.mkdir(parents=True, exist_ok=True)
     processed, indexed, skipped, failed = 0, 0, 0, 0
     rows = {}
@@ -216,10 +216,10 @@ def build(args):
                 failed += 1
                 if failed <= 5:
                     print(f'[Warning] {doc_id}: {e}')
-            if len(rows) >= args.segment_size:
+            if len(rows) >= settings.SEGMENT_SIZE:
                 segment_paths.append(write_segment(rows, temp_dir, len(segment_paths)))
                 rows.clear()
-            if args.limit and processed >= args.limit:
+            if settings.LIMIT and processed >= settings.LIMIT:
                 break
             if processed % 1000 == 0:
                 print(f'Read {processed:,} records; indexed {indexed:,}; skipped {skipped:,}; errors {failed:,}', flush=True)
@@ -254,37 +254,16 @@ def lookup(term, output_dir):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='ClueWeb09 positional inverted index')
-    parser.add_argument('--input', help='Path to 06.warc or 06.warc.gz')
-    parser.add_argument('--output', default='index_output', help='Output folder')
-    parser.add_argument('--limit', type=int, default=0, help='Only process first N WARC responses for testing')
-    parser.add_argument('--segment-size', type=int, default=100000, help='Max term/doc postings in memory per segment')
-    parser.add_argument('--lookup', help='Find the postings of a single term')
-    args = parser.parse_args()
-    if args.lookup:
-        lookup(args.lookup, args.output)
-    elif args.input:
-        build(args)
+    output_dir = Path(config.OUTPUT_DIR)
+    if config.MODE == 'lookup':
+        if not config.LOOKUP_TERM:
+            raise SystemExit('Set LOOKUP_TERM in config.py when MODE is "lookup".')
+        lookup(config.LOOKUP_TERM, output_dir)
+    elif config.MODE == 'build':
+        build(config)
     else:
-        parser.error('--input is required when not doing --lookup')
+        raise SystemExit('MODE in config.py must be "build" or "lookup".')
 
 
 if __name__ == "__main__":
-    import sys
-
-    if stopwords and stemming:
-        output_folder = "result_stopwords_stemming"
-    elif stopwords:
-        output_folder = "result_stopwords"
-    elif stemming:
-        output_folder = "result_stemming"
-    else:
-        output_folder = "result"
-
-    if len(sys.argv) == 1:
-        sys.argv.extend([
-            "--input", "06.warc",
-            "--output", output_folder
-        ])
-
     main()
