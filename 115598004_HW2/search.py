@@ -1,17 +1,22 @@
 
+"""讀取倒排索引，解析使用者查詢並依相關度排序文件。"""
+
 import math
 import re
 import sqlite3
-import argparse
 import fnmatch
 import heapq
 import jellyfish
 from pathlib import Path
 from collections import Counter, defaultdict
+import config
 
 BASE = Path(__file__).resolve().parent
+# TOKEN 擷取一般英文／Unicode 詞語，允許詞中包含連字號或撇號。
 TOKEN = re.compile(r"[^\W_]+(?:[-'’][^\W_]+)*", re.UNICODE)
+# 倒排索引每行中的文件編號、詞頻及詞語出現位置。
 POSTING = re.compile(rb"(\d{5}), (\d+): <([^>]*)>")
+# 查詢語法的詞法規則；順序讓較特殊的運算式先被辨識。
 LEX = re.compile(
     r'\s+|"[^"]*"|(?:SUBSTR|SPELL|SOUND)\([^()]*\)'
     r'|NEAR/\d+|[()]|[^\s()"]+', re.I
@@ -19,14 +24,17 @@ LEX = re.compile(
 
 
 def tokenize(text):
+    """切分文字並統一轉成小寫，供索引詞與查詢詞使用。"""
     return [m.group().casefold() for m in TOKEN.finditer(text)]
 
 
 def weight(tf, idf):
+    """計算對數詞頻與 IDF 的乘積，作為 TF-IDF 權重。"""
     return (1 + math.log10(tf)) * idf if tf > 0 else 0
 
 
 def grams(word, n=3):
+    """將詞語拆成長度為 n 的連續字元片段，供近似比對使用。"""
     if len(word) < n:
         return {word}
     return {word[i:i+n] for i in range(len(word)-n+1)}
@@ -34,13 +42,16 @@ def grams(word, n=3):
 
 class SearchEngine:
     def __init__(self, folder):
+        """載入索引文件與 SQLite 快取，準備搜尋所需的狀態。"""
         self.folder = Path(folder)
         self.path = self.folder / "postings.txt"
 
+        # 三個索引檔需位於同一目錄；資料不完整時立即回報錯誤。
         for name in ("postings.txt", "dictionary.tsv", "documents.tsv"):
             if not (self.folder / name).is_file():
                 raise FileNotFoundError(f"找不到 {name}")
 
+        # 讀取文件清單（略過標題列），用於文件總數及 NOT 查詢。
         with (self.folder / "documents.tsv").open(
             encoding="utf-8-sig"
         ) as f:
@@ -51,6 +62,8 @@ class SearchEngine:
             }
 
         self.N = len(self.docids)
+        # terms 儲存詞語在 postings.txt 的位置；norms 儲存文件向量長度；
+        # meta 用來判斷快取是否仍對應目前的索引檔。
         self.db = sqlite3.connect(
             self.folder / "search_cache_bonus.sqlite3"
         )
@@ -68,6 +81,7 @@ class SearchEngine:
             "(key TEXT PRIMARY KEY, value TEXT)"
         )
 
+        # 檔案大小、修改時間與文件數組成索引簽章；變動時重建快取。
         stat = self.path.stat()
         signature = f"{stat.st_size}:{stat.st_mtime_ns}:{self.N}:bonus-v2"
         old = self.db.execute(
@@ -77,6 +91,7 @@ class SearchEngine:
         if not old or old[0] != signature:
             self.build_cache(signature)
 
+        # postings 與位置資訊採用按需讀取，並分別以字典快取。
         self.norms = dict(self.db.execute("SELECT * FROM norms"))
         self.file = self.path.open("rb")
         self.post_cache = {}
@@ -96,6 +111,7 @@ class SearchEngine:
 
     # 1. 建立快取
     def build_cache(self, signature):
+        """掃描倒排索引，建立詞語位移表及每份文件的向量長度。"""
         print("Building search cache...")
         squared = defaultdict(float)
         batch = []
@@ -104,6 +120,8 @@ class SearchEngine:
             self.db.execute("DELETE FROM terms")
             self.db.execute("DELETE FROM norms")
 
+            # 以二進位逐行讀取，記下每個詞條在檔案中的起始位移，
+            # 之後即可 seek 到指定詞條，而不必載入整份索引。
             with self.path.open("rb") as f:
                 while True:
                     offset = f.tell()
@@ -125,6 +143,8 @@ class SearchEngine:
                         )
                         batch.clear()
 
+                    # 對每個出現的詞計算文件權重平方，最後加總後開根號，
+                    # 得到文件向量的長度（用於餘弦相似度）。
                     idf = math.log10(self.N / df) if df else 0
 
                     if idf:
@@ -152,8 +172,10 @@ class SearchEngine:
 
     # 2. 讀取 TF 或 Positions
     def get_postings(self, term, positions=False):
+        """讀取詞語的倒排資料；可回傳詞頻或詞語在文件中的位置。"""
         cache = self.pos_cache if positions else self.post_cache
 
+        # 先查記憶體快取，避免重複讀取索引檔。
         if term in cache:
             return cache[term]
 
@@ -162,6 +184,7 @@ class SearchEngine:
         ).fetchone()
 
         if not row:
+            # 詞語不在字典中時以空結果快取，避免反覆查詢資料庫。
             cache[term] = (0, {})
             return cache[term]
 
@@ -169,6 +192,8 @@ class SearchEngine:
         self.file.seek(offset)
         line = self.file.readline()
 
+        # postings 行格式為「文件 ID、詞頻、位置清單」；
+        # 片語／NEAR 搜尋需要位置，其餘搜尋只需要詞頻。
         if positions:
             data = {
                 m[1].decode("ascii"): [
@@ -186,6 +211,7 @@ class SearchEngine:
         return df, data
 
     def get_df(self, term):
+        """查詢詞語的文件頻率（包含該詞的文件數）。"""
         row = self.db.execute(
             "SELECT df FROM terms WHERE term=?", (term,)
         ).fetchone()
@@ -193,6 +219,7 @@ class SearchEngine:
 
     # 3. N-gram Index
     def build_ngram(self):
+        """建立 N-gram 到詞彙表的反向索引，供模糊候選搜尋使用。"""
         if self.ngram_index is not None:
             return
 
@@ -204,6 +231,7 @@ class SearchEngine:
 
         index = defaultdict(set)
 
+        # 每個詞會被加入其所有字元片段對應的集合。
         for word in self.vocabulary:
             for gram in grams(word):
                 index[gram].add(word)
@@ -212,8 +240,10 @@ class SearchEngine:
         print("N-gram Index ready.\n")
 
     def ngram_candidates(self, text):
+        """找出包含輸入文字所有 N-gram 的候選詞。"""
         self.build_ngram()
 
+        # 短於 n 的文字沒有足夠片段可縮小範圍，只能檢查整個詞彙表。
         if len(text) < 3:
             return self.vocabulary
 
@@ -229,15 +259,18 @@ class SearchEngine:
 
     # 4. Wildcard / Substring
     def expand(self, pattern, substring=False):
+        """將萬用字元或子字串模式展開成符合條件的索引詞。"""
         pattern = pattern.casefold()
 
         if substring:
             if not pattern:
                 raise ValueError("SUBSTR 不能為空")
 
+            # 先用 N-gram 篩選候選詞，再做完整子字串檢查。
             candidates = self.ngram_candidates(pattern)
             matches = [w for w in candidates if pattern in w]
         else:
+            # 使用模式中最長的固定片段找候選詞，再由 fnmatch 驗證整個模式。
             fixed = max(re.split(r"[*?]", pattern), key=len)
             candidates = self.ngram_candidates(fixed)
             matches = [
@@ -245,6 +278,7 @@ class SearchEngine:
                 if fnmatch.fnmatchcase(w, pattern)
             ]
 
+        # 限制展開規模，避免查詢過寬時產生過多詞與文件。
         if len(matches) > 5000:
             raise ValueError("匹配詞超過 5000，請縮小查詢範圍")
 
@@ -252,11 +286,13 @@ class SearchEngine:
 
     # 5. Phrase Search
     def phrase_docs(self, terms):
+        """回傳依照指定順序且位置連續出現所有詞語的文件。"""
         data = [self.get_postings(t, True)[1] for t in terms]
 
         if not data:
             return set()
 
+        # 先取所有詞都出現的文件，再比較它們的位置是否連續。
         common = set(data[0])
 
         for d in data[1:]:
@@ -265,6 +301,7 @@ class SearchEngine:
         result = set()
 
         for doc in common:
+            # 將後續詞的位置往回移其詞序索引；有共同起點就代表片語匹配。
             starts = set(data[0][doc])
 
             for i, d in enumerate(data[1:], 1):
@@ -280,6 +317,7 @@ class SearchEngine:
 
     # 6. Proximity Search
     def near_docs(self, first, second, distance):
+        """回傳兩個詞在同一文件中相距不超過指定距離的文件。"""
         a = self.get_postings(first, True)[1]
         b = self.get_postings(second, True)[1]
         result = set()
@@ -289,6 +327,7 @@ class SearchEngine:
             right = sorted(b[doc])
             i = j = 0
 
+            # 兩份位置清單已排序，用雙指標比較，避免逐一比對所有位置組合。
             while i < len(left) and j < len(right):
                 diff = abs(left[i] - right[j])
 
@@ -305,6 +344,7 @@ class SearchEngine:
 
     # 7. Spell Correction：比較候選詞，不再直接返回錯字
     def spell_correct(self, word):
+        """以 N-gram 篩選候選詞，再用編輯距離與詞頻決定修正結果。"""
         word = word.casefold()
         self.build_ngram()
 
@@ -316,6 +356,7 @@ class SearchEngine:
 
         options = []
 
+        # 排除長度差異過大的詞，並只保留編輯距離不超過 2 的候選詞。
         for candidate in candidates:
             if abs(len(candidate) - len(word)) > 2:
                 continue
@@ -371,11 +412,13 @@ class SearchEngine:
 
     # 8. Phonetic Correction：搜尋同音候選詞的聯集
     def sound_correct(self, word):
+        """以 Metaphone 找出近似發音詞，並依距離與詞頻選出候選集合。"""
         word = word.casefold()
 
         if not re.fullmatch(r"[a-z]+", word):
             raise ValueError("SOUND 只支援英文字母")
 
+        # 同音索引只在首次需要時建立，之後重複使用。
         if self.phonetic_index is None:
             print("Building Phonetic Index...")
 
@@ -430,9 +473,11 @@ class SearchEngine:
 
     # 9. Query Parser
     def parse(self, query):
+        """將查詢字串切成 token，並依運算子優先序建立查詢語法樹。"""
         tokens = []
         end = 0
 
+        # 確認每個字元都被詞法規則涵蓋，避免非法字元被靜默忽略。
         for m in LEX.finditer(query):
             if m.start() != end:
                 raise ValueError("查詢語法錯誤")
@@ -449,6 +494,7 @@ class SearchEngine:
         self.i = 0
         self.rewrites = []
 
+        # 由最低優先序的 OR 開始遞迴解析，其他解析函式逐層處理優先運算式。
         node = self.parse_or()
 
         if self.i != len(tokens):
@@ -459,14 +505,17 @@ class SearchEngine:
         return node
 
     def peek(self):
+        """查看目前 token；若已到結尾則回傳 None。"""
         return self.tokens[self.i] if self.i < len(self.tokens) else None
 
     def take(self):
+        """取出目前 token 並將解析位置往前移一格。"""
         token = self.peek()
         self.i += 1
         return token
 
     def parse_or(self):
+        """解析 OR；其優先序低於 AND。"""
         node = self.parse_and()
 
         while self.peek() and self.peek().upper() == "OR":
@@ -476,6 +525,7 @@ class SearchEngine:
         return node
 
     def parse_and(self):
+        """解析 AND 運算式。"""
         node = self.parse_group()
 
         while self.peek() and self.peek().upper() == "AND":
@@ -486,6 +536,7 @@ class SearchEngine:
 
     def parse_group(self):
         # 保留原本一般多詞查詢採 OR 的行為
+        """解析一組連續查詢詞；一般空白分隔的詞預設以 OR 串接。"""
         node = self.parse_near()
 
         while (
@@ -498,6 +549,7 @@ class SearchEngine:
         return node
 
     def parse_near(self):
+        """解析 NEAR/k，並確認兩側都是單一詞項且距離至少為 1。"""
         node = self.parse_unary()
 
         while self.peek() and re.fullmatch(
@@ -514,6 +566,7 @@ class SearchEngine:
         return node
 
     def parse_unary(self):
+        """解析 NOT、括號、片語、特殊函式、萬用字元或一般詞項。"""
         t = self.peek()
 
         if t is None or t == ")" or t.upper() in ("AND", "OR"):
@@ -535,6 +588,7 @@ class SearchEngine:
 
         self.take()
 
+        # 雙引號內容成為片語；特殊函式在解析階段即轉成索引詞清單。
         if t.startswith('"'):
             words = tokenize(t[1:-1])
             if not words:
@@ -577,6 +631,7 @@ class SearchEngine:
 
     # 10. 找候選文件
     def candidates(self, node):
+        """依查詢語法樹遞迴計算符合條件的文件 ID 集合。"""
         kind = node[0]
 
         if kind == "TERM":
@@ -597,12 +652,14 @@ class SearchEngine:
         if kind == "NOT":
             return self.docids - self.candidates(node[1])
 
+        # 布林運算透過集合交集（AND）或聯集（OR）合併子查詢結果。
         a = self.candidates(node[1])
         b = self.candidates(node[2])
 
         return a & b if kind == "AND" else a | b
 
     def positive_terms(self, node):
+        """收集查詢中用於相關度計分的正向詞項，忽略 NOT 子樹。"""
         kind = node[0]
 
         if kind == "TERM":
@@ -624,9 +681,12 @@ class SearchEngine:
 
     # 11. TF-IDF + Cosine Similarity
     def search(self, query, top_k=0):
+        """執行查詢並以 TF-IDF 餘弦相似度排序；top_k 為 0 時回傳全部。"""
+        # 每次搜尋清空詞頻／位置快取，避免舊查詢佔用太多記憶體。
         self.post_cache.clear()
         self.pos_cache.clear()
 
+        # 先解析查詢並取得布林條件候選文件，再建立正向詞項的查詢向量。
         tree = self.parse(query)
         candidates = self.candidates(tree)
         qtf = Counter(self.positive_terms(tree))
@@ -637,6 +697,7 @@ class SearchEngine:
         qnorm2 = 0
         dot = defaultdict(float)
 
+        # 計算查詢向量長度及查詢與各候選文件向量的內積。
         for term, tfq in qtf.items():
             df, postings = self.get_postings(term)
 
@@ -659,6 +720,7 @@ class SearchEngine:
 
         qnorm = math.sqrt(qnorm2)
 
+        # 餘弦相似度 = 內積 /（查詢向量長度 × 文件向量長度）。
         results = [
             (doc, dot[doc] / (qnorm * self.norms[doc]))
             for doc in candidates
@@ -676,15 +738,18 @@ class SearchEngine:
         return results
 
     def close(self):
+        """關閉索引檔與 SQLite 資料庫連線。"""
         self.file.close()
         self.db.close()
 
 
 # 12. 自動輸出 TXT
 def save_results(query, results, rewrites=None):
+    """列印並儲存查詢結果；若檔名已存在則加流水號避免覆寫。"""
     folder = BASE / "search_results"
     folder.mkdir(exist_ok=True)
 
+    # 移除檔名不允許的字元，並限制長度；保留原始查詢在檔案內容中。
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", query)
     name = re.sub(r"\s+", "_", name).strip(" ._")[:70] or "query"
 
@@ -694,6 +759,7 @@ def save_results(query, results, rewrites=None):
     path = folder / f"{name}.txt"
     i = 2
 
+    # 避免覆蓋先前執行產生的相同查詢結果。
     while path.exists():
         path = folder / f"{name}_{i}.txt"
         i += 1
@@ -725,13 +791,9 @@ def save_results(query, results, rewrites=None):
 
 # 13. Main
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--index", default=str(BASE / "result"))
-    parser.add_argument("--query", default=None)
-    parser.add_argument("--top-k", type=int, default=0)
-    args = parser.parse_args()
-
-    engine = SearchEngine(args.index)
+    """讀取設定檔參數，啟動互動式或單次搜尋流程。"""
+    # 建立搜尋引擎；不論正常結束或遇到中斷，都在 finally 關閉資源。
+    engine = SearchEngine(config.INDEX_DIR)
 
     print("========== IR Search Engine ==========")
     print("Basic: Free Text, AND, OR")
@@ -745,9 +807,10 @@ def main():
 
     try:
         while True:
-            if args.query is not None:
-                query = args.query
+            if config.QUERY is not None:
+                query = config.QUERY
             else:
+                # 互動模式下，EOF 或 Ctrl-C 會結束輸入迴圈。
                 try:
                     query = input("Enter Query: ").strip()
                 except (EOFError, KeyboardInterrupt):
@@ -757,13 +820,14 @@ def main():
                 break
 
             if query:
+                # 查詢錯誤僅顯示訊息，讓互動模式可繼續接受下一個查詢。
                 try:
-                    results = engine.search(query, args.top_k)
+                    results = engine.search(query, config.TOP_K)
                     save_results(query, results, engine.rewrites)
                 except ValueError as e:
                     print(f"Query Error: {e}\n")
 
-            if args.query is not None:
+            if config.QUERY is not None:
                 break
     finally:
         engine.close()
