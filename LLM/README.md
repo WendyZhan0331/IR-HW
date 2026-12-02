@@ -60,3 +60,32 @@ Answer: <a generated answer>
 The exact model tag and generated answer can vary. The test reports clear
 errors if Ollama is unavailable, the configured model is not installed, the
 request times out, or the server returns an invalid response.
+
+## Read ClueWeb09 documents
+
+`document_reader.py` reads the uncompressed WARC file configured by
+`WARC_PATH` and validates IDs against `INDEX_DIR/documents.tsv`. It creates
+`document_offsets.sqlite3` once, mapping the five-digit DocID used by HW1 to
+the corresponding WARC record offset. Later reads seek directly to the
+record, instead of rescanning the 1 GB corpus. The offset database is a
+rebuildable local cache and is ignored by Git.
+
+```python
+from LLM.document_reader import DocumentReader
+
+with DocumentReader() as reader:
+    document = reader.get_document("10936")
+    print(document["url"])
+    print(document["text"])
+```
+
+The returned text has HTML tags and non-visible script/style content removed;
+numbers and visible special tokens remain. Encoding fallbacks are indicated
+by `encoding_fallback`. Missing IDs, read errors, and empty documents raise
+specific exceptions.
+
+Run the integration tests with:
+
+```bash
+.venv/bin/python -m unittest LLM.test_document_reader -v
+```

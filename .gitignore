@@ -8,9 +8,11 @@ venv/
 
 # HW2 runtime search cache
 search_cache_bonus.sqlite3
+LLM/document_offsets.sqlite3
 
 # macOS
 .DS_Store
 
 # large files
 postings.txt
+06.warc
