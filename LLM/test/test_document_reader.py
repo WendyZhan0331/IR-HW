@@ -7,7 +7,7 @@ from pathlib import Path
 
 search_module = importlib.import_module("115598004_HW2.search")
 reader_module = importlib.import_module("LLM.document_reader")
-hw1_directory = Path(__file__).resolve().parents[1] / "115598004_HW1"
+hw1_directory = Path(__file__).resolve().parents[2] / "115598004_HW1"
 sys.path.insert(0, str(hw1_directory))
 try:
     hw1_module = importlib.import_module("main")

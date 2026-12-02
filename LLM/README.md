@@ -84,8 +84,32 @@ numbers and visible special tokens remain. Encoding fallbacks are indicated
 by `encoding_fallback`. Missing IDs, read errors, and empty documents raise
 specific exceptions.
 
-Run the integration tests with:
+Run the document-reader integration tests with:
 
 ```bash
-.venv/bin/python -m unittest LLM.test_document_reader -v
+.venv/bin/python -m unittest LLM.test.test_document_reader -v
+```
+
+## Retrieve documents for RAG
+
+`Retriever` combines the existing HW2 search API with `DocumentReader`.
+Results contain the HW2 rank, DocID, similarity score, document text excerpt,
+and URL. Long documents are excerpted around query matches; the configurable
+`max_chars` limit applies to the returned `document_content`.
+
+```python
+from LLM.retriever import Retriever
+
+retriever = Retriever(max_chars=2000)
+results = retriever.retrieve("comput A-Z", top_k=5)
+
+for result in results:
+    print(result["rank"], result["doc_id"], result["similarity_score"])
+    print(result["document_content"])
+```
+
+Run the retriever tests and ClueWeb09 example from the repository root:
+
+```bash
+.venv/bin/python -m LLM.test.test_retriever -v
 ```
