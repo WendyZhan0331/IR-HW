@@ -10,9 +10,14 @@ import jellyfish
 import nltk
 from pathlib import Path
 from collections import Counter, defaultdict
-import config
 from nltk.corpus import stopwords as nltk_stopwords
 from nltk.stem import PorterStemmer
+from typing import TypedDict
+
+if __package__:
+    from . import config
+else:
+    import config
 
 BASE = Path(__file__).resolve().parent
 # TOKEN 擷取一般英文／Unicode 詞語，允許詞中包含連字號或撇號。
@@ -35,6 +40,12 @@ if config.REMOVE_STOPWORDS:
         STOPWORDS = set(nltk_stopwords.words("english"))
 
 STEMMER = PorterStemmer() if config.APPLY_STEMMING else None
+
+
+class SearchResult(TypedDict):
+    doc_id: str
+    rank: int
+    similarity_score: float
 
 
 def normalize_token(token):
@@ -789,6 +800,34 @@ class SearchEngine:
         """關閉索引檔與 SQLite 資料庫連線。"""
         self.file.close()
         self.db.close()
+
+
+def search_documents(
+    query: str,
+    top_k: int = 10,
+    index_dir: str | Path | None = None,
+) -> list[SearchResult]:
+    """Return ranked search results using the existing HW2 search engine."""
+    if not isinstance(query, str):
+        raise TypeError("query must be a string")
+    if not query.strip():
+        raise ValueError("query cannot be empty")
+    if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
+        raise ValueError("top_k must be a positive integer")
+
+    engine = SearchEngine(index_dir or config.INDEX_DIR)
+    try:
+        raw_results = engine.search(query.strip(), top_k)
+        return [
+            {
+                "doc_id": doc_id,
+                "rank": rank,
+                "similarity_score": score,
+            }
+            for rank, (doc_id, score) in enumerate(raw_results, start=1)
+        ]
+    finally:
+        engine.close()
 
 
 # 12. 自動輸出 TXT

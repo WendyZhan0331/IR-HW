@@ -28,3 +28,23 @@ python 115598004_HW2/search.py
 - `QUERY`：設定查詢字串時執行一次；設為 `None` 則進入互動搜尋。
 - `TOP_K`：回傳結果數；`0` 表示回傳全部結果。
 - `REMOVE_STOPWORDS`、`APPLY_STEMMING`：查詢前處理設定，需與 HW1 `config.py` 中的值一致。
+
+#### Python 搜尋 API
+
+HW2 搜尋功能可由其他模組呼叫，回傳項目包含 `doc_id`、`rank` 和 `similarity_score`。由於 HW2 資料夾名稱以數字開頭，可用 `importlib` 載入：
+
+```python
+from importlib import import_module
+
+search_documents = import_module(
+    "115598004_HW2.search"
+).search_documents
+
+results = search_documents("comput", top_k=5)
+```
+
+`top_k` 必須是正整數；空白查詢會拋出 `ValueError`，沒有匹配文件則回傳空清單。測試封裝結果與原搜尋排序一致：
+
+```bash
+.venv/bin/python -m unittest 115598004_HW2.test_search
+```
