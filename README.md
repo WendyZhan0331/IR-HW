@@ -27,3 +27,4 @@ python 115598004_HW2/search.py
 - `INDEX_DIR`：索引檔所在資料夾。
 - `QUERY`：設定查詢字串時執行一次；設為 `None` 則進入互動搜尋。
 - `TOP_K`：回傳結果數；`0` 表示回傳全部結果。
+- `REMOVE_STOPWORDS`、`APPLY_STEMMING`：查詢前處理設定，需與 HW1 `config.py` 中的值一致。

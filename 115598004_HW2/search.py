@@ -7,9 +7,12 @@ import sqlite3
 import fnmatch
 import heapq
 import jellyfish
+import nltk
 from pathlib import Path
 from collections import Counter, defaultdict
 import config
+from nltk.corpus import stopwords as nltk_stopwords
+from nltk.stem import PorterStemmer
 
 BASE = Path(__file__).resolve().parent
 # TOKEN 擷取一般英文／Unicode 詞語，允許詞中包含連字號或撇號。
@@ -22,10 +25,52 @@ LEX = re.compile(
     r'|NEAR/\d+|[()]|[^\s()"]+', re.I
 )
 
+STOPWORDS = set()
+
+if config.REMOVE_STOPWORDS:
+    try:
+        STOPWORDS = set(nltk_stopwords.words("english"))
+    except LookupError:
+        nltk.download("stopwords")
+        STOPWORDS = set(nltk_stopwords.words("english"))
+
+STEMMER = PorterStemmer() if config.APPLY_STEMMING else None
+
+
+def normalize_token(token):
+    """依照索引設定正規化單一詞項；停用詞回傳 None。"""
+    word = token.casefold()
+
+    if config.REMOVE_STOPWORDS and word in STOPWORDS:
+        return None
+
+    return STEMMER.stem(word) if STEMMER else word
+
 
 def tokenize(text):
-    """切分文字並統一轉成小寫，供索引詞與查詢詞使用。"""
-    return [m.group().casefold() for m in TOKEN.finditer(text)]
+    """套用與 HW1 相同的停用詞移除及 stemming 後回傳查詢詞。"""
+    words = []
+
+    for match in TOKEN.finditer(text):
+        word = normalize_token(match.group())
+        if word is not None:
+            words.append(word)
+
+    return words
+
+
+def tokenize_phrase(text):
+    """回傳正規化片語詞項及其原始 token 位置。"""
+    words = []
+    positions = []
+
+    for position, match in enumerate(TOKEN.finditer(text)):
+        word = normalize_token(match.group())
+        if word is not None:
+            words.append(word)
+            positions.append(position)
+
+    return words, positions
 
 
 def weight(tf, idf):
@@ -285,12 +330,15 @@ class SearchEngine:
         return sorted(matches)
 
     # 5. Phrase Search
-    def phrase_docs(self, terms):
+    def phrase_docs(self, terms, positions=None):
         """回傳依照指定順序且位置連續出現所有詞語的文件。"""
         data = [self.get_postings(t, True)[1] for t in terms]
 
         if not data:
             return set()
+
+        if positions is None:
+            positions = list(range(len(terms)))
 
         # 先取所有詞都出現的文件，再比較它們的位置是否連續。
         common = set(data[0])
@@ -301,11 +349,11 @@ class SearchEngine:
         result = set()
 
         for doc in common:
-            # 將後續詞的位置往回移其詞序索引；有共同起點就代表片語匹配。
-            starts = set(data[0][doc])
+            # 使用原始 token 位移，保留被移除停用詞留下的位置間隔。
+            starts = {p - positions[0] for p in data[0][doc]}
 
-            for i, d in enumerate(data[1:], 1):
-                starts &= {p-i for p in d[doc]}
+            for position, postings in zip(positions[1:], data[1:]):
+                starts &= {p - position for p in postings[doc]}
 
                 if not starts:
                     break
@@ -590,10 +638,10 @@ class SearchEngine:
 
         # 雙引號內容成為片語；特殊函式在解析階段即轉成索引詞清單。
         if t.startswith('"'):
-            words = tokenize(t[1:-1])
+            words, positions = tokenize_phrase(t[1:-1])
             if not words:
                 raise ValueError("空片語")
-            return ("PHRASE", words)
+            return ("PHRASE", words, positions)
 
         m = re.fullmatch(r"SUBSTR\(([^()]*)\)", t, re.I)
         if m:
@@ -644,7 +692,7 @@ class SearchEngine:
             return docs
 
         if kind == "PHRASE":
-            return self.phrase_docs(node[1])
+            return self.phrase_docs(node[1], node[2])
 
         if kind == "NEAR":
             return self.near_docs(node[1], node[2], node[3])
